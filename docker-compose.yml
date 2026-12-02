@@ -1,0 +1,49 @@
+version: '3.8'
+
+services:
+  # Ollama service - runs the local LLM model
+  ollama:
+    image: ollama/ollama:latest
+    container_name: ollama
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_models:/root/.ollama/models
+    environment:
+      - OLLAMA_HOST=0.0.0.0
+    healthcheck:
+      test: ["CMD-SHELL", "ollama list >/dev/null 2>&1 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  # AI Review application
+  ai_review:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: ai_review
+    depends_on:
+      ollama:
+        condition: service_healthy
+    environment:
+      - AI_REVIEW__PROVIDER=ollama
+      - AI_REVIEW__BASE_URL=http://host.docker.internal:11434
+      - AI_REVIEW__MODEL_NDA=qwen2.5-coder:7b
+      - AI_REVIEW__LOG_LEVEL=INFO
+      - AI_REVIEW__LANGFUSE_ENABLED=false
+      - AI_REVIEW__SNAPSHOTS_PATH=/ai_review_backups
+      - GIT_CONFIG_COUNT=1
+      - GIT_CONFIG_KEY_0=safe.directory
+      - "GIT_CONFIG_VALUE_0=*"
+    volumes:
+      - ollama_models:/root/.ollama/models
+      - .env:/app/.env:ro
+      - ../../.git:/app/.git:ro
+    working_dir: /app
+    command: ["python", "-m", "src.ai_review.cli", "review-staged"]
+    restart: unless-stopped
+
+volumes:
+  ollama_models:

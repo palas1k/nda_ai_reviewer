@@ -1,0 +1,224 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>ai_review — схема работы</title>
+<style>
+  :root { color-scheme: light; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background: #f6f7f9; color: #1f2328; }
+  header { position: sticky; top: 0; z-index: 10; display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
+           padding: 10px 16px; background: #fff; border-bottom: 1px solid #d8dee4; }
+  header h1 { font-size: 15px; margin: 0 12px 0 0; font-weight: 600; color: #57606a; }
+  button { font: inherit; padding: 5px 10px; border: 1px solid #d0d7de; border-radius: 6px; background: #f6f8fa; cursor: pointer; }
+  button:hover { background: #eef1f4; }
+  #scaleLabel { min-width: 52px; text-align: center; font-variant-numeric: tabular-nums; color: #57606a; }
+  #viewport { height: calc(100vh - 54px); overflow: auto; padding: 16px; cursor: grab; }
+  #viewport.dragging { cursor: grabbing; }
+  #stage { zoom: 1; width: max-content; min-width: 100%; background: #fff; border: 1px solid #d8dee4; border-radius: 8px; padding: 24px; }
+  .diagram { margin: 0 0 40px; }
+  .diagram:last-child { margin-bottom: 0; }
+  .diagram h2 { font-size: 16px; margin: 0 0 16px; }
+  .mermaid { margin: 0; }
+  .mermaid svg { max-width: none !important; height: auto; }
+  .hint { margin-left: auto; font-size: 12px; color: #57606a; }
+  .error { color: #cf222e; white-space: pre-wrap; }
+  @media print {
+    header { display: none; }
+    #viewport { height: auto; overflow: visible; padding: 0; }
+    #stage { border: 0; padding: 0; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>ai_review</h1>
+  <button id="out" title="Уменьшить">−</button>
+  <span id="scaleLabel">100%</span>
+  <button id="in" title="Увеличить">+</button>
+  <button id="reset">100%</button>
+  <button id="fit">По ширине</button>
+  <button id="print">Печать / PDF</button>
+  <span class="hint">Ctrl+колесо — масштаб, перетаскивание — прокрутка. Нужен интернет для загрузки mermaid.js</span>
+</header>
+
+<div id="viewport">
+  <div id="stage">
+    <section class="diagram">
+      <h2>1. Основной поток review-staged</h2>
+      <pre class="mermaid">
+sequenceDiagram
+    autonumber
+    actor U as Пользователь
+    participant CLI as cli.py
+    participant GIT as git_client
+    participant M as ReviewManager
+    participant S as DiffSanitizer
+    participant A as ai_client
+    participant B as benchmarks
+
+    U->>CLI: review-staged [--skip-ai]
+    CLI->>GIT: git diff --cached
+    GIT-->>CLI: diff
+    CLI->>GIT: git status --porcelain
+    GIT-->>CLI: file_list (рабочее дерево, не diff!)
+    CLI->>A: health_check()
+    A-->>CLI: True / False
+    alt Ollama недоступен и нет --skip-ai
+        CLI-->>U: exit 1
+    end
+    CLI->>M: review_diff(diff, file_list)
+    M->>B: start_benchmark_session()
+    M->>S: sanitize(diff, file_list)
+    S->>S: фильтр файлов -> лимиты -> маска секретов
+    alt high-risk NDA
+        S-->>M: NDASensitiveDataDetected
+        M->>B: finish(success=False, nda_status=blocked)
+        M-->>CLI: success=False, nda_detected=True
+    else обычный путь
+        S-->>M: sanitized_diff
+        M->>A: generate(system_prompt, user_prompt + diff)
+        A-->>M: текст ответа модели
+        M->>M: _parse_review_result() -> JSON
+        M->>B: finish(success=True)
+        M-->>CLI: dict (summary, issues, ...)
+    end
+    CLI->>U: logger.info(результат)
+      </pre>
+    </section>
+
+    <section class="diagram">
+      <h2>2. Структура модуля</h2>
+      <pre class="mermaid">
+flowchart LR
+    subgraph CLI["cli.py — команды"]
+        C1["review-staged"]
+        C2["review-last"]
+        C3["review-branch"]
+        C4["bench"]
+        C5["changelog / pr-template"]
+        C6["lint"]
+    end
+
+    subgraph CORE["Оркестрация"]
+        M["ReviewManager"]
+    end
+
+    subgraph IN["Вход"]
+        G["git_client&lt;br/&gt;subprocess git"]
+        S["diff_processor&lt;br/&gt;DiffSanitizer"]
+    end
+
+    subgraph AI["Модель"]
+        F["create_ai_client"]
+        H["Ollama HTTP"]
+        L["Ollama CLI"]
+        O["OpenAI-compatible"]
+    end
+
+    subgraph OUT["Выход"]
+        B["benchmarks&lt;br/&gt;JSONL-файлы"]
+        ST["_store_result&lt;br/&gt;TODO MongoDB"]
+        LOG["logger"]
+    end
+
+    C1 & C2 & C3 & C4 --> M
+    C1 & C2 & C3 --> G
+    C5 -.-> G
+    C6 -.->|ruff/mypy| C6
+    M --> S
+    M --> F
+    F --> H & L & O
+    M --> B
+    M -.-> ST
+    M & CLI & S & B --> LOG
+      </pre>
+    </section>
+
+    <section class="diagram">
+      <h2>3. Выбор AI-клиента</h2>
+      <pre class="mermaid">
+flowchart TD
+    P{"AI_REVIEW__PROVIDER?"}
+    P -->|"ollama"| HH["OllamaHttpClient&lt;br/&gt;/api/chat"]
+    P -->|"ollama-cli"| LL["OllamaLocalClient&lt;br/&gt;subprocess: ollama run"]
+    P -->|"openai-compatible"| OAI["OpenAICompatibleClient&lt;br/&gt;/chat/completions"]
+      </pre>
+    </section>
+  </div>
+</div>
+
+<script type="module">
+  import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs";
+
+  const stage = document.getElementById("stage");
+  const viewport = document.getElementById("viewport");
+  const label = document.getElementById("scaleLabel");
+  let zoom = 1;
+
+  const MIN = 0.25, MAX = 5, STEP = 0.15;
+
+  function apply() {
+    stage.style.zoom = zoom;
+    label.textContent = Math.round(zoom * 100) + "%";
+  }
+
+  function setZoom(value) {
+    zoom = Math.min(MAX, Math.max(MIN, value));
+    apply();
+  }
+
+  function fit() {
+    // Сбрасываем, измеряем ширину самой широкой диаграммы и подгоняем масштаб.
+    stage.style.zoom = 1;
+    const svgs = stage.querySelectorAll(".mermaid svg");
+    let widest = 0;
+    svgs.forEach((svg) => {
+      widest = Math.max(widest, svg.getBoundingClientRect().width);
+    });
+    const available = viewport.clientWidth - 56;
+    if (widest > 0) setZoom(Math.min(1, available / widest));
+  }
+
+  document.getElementById("in").onclick = () => setZoom(zoom + STEP);
+  document.getElementById("out").onclick = () => setZoom(zoom - STEP);
+  document.getElementById("reset").onclick = () => setZoom(1);
+  document.getElementById("fit").onclick = fit;
+  document.getElementById("print").onclick = () => window.print();
+
+  viewport.addEventListener("wheel", (event) => {
+    if (!event.ctrlKey) return;
+    event.preventDefault();
+    setZoom(zoom + (event.deltaY < 0 ? STEP : -STEP));
+  }, { passive: false });
+
+  // Перетаскивание для прокрутки.
+  let drag = null;
+  viewport.addEventListener("pointerdown", (event) => {
+    if (event.target.closest("button")) return;
+    drag = { x: event.clientX, y: event.clientY, left: viewport.scrollLeft, top: viewport.scrollTop };
+    viewport.classList.add("dragging");
+    viewport.setPointerCapture(event.pointerId);
+  });
+  viewport.addEventListener("pointermove", (event) => {
+    if (!drag) return;
+    viewport.scrollLeft = drag.left - (event.clientX - drag.x);
+    viewport.scrollTop = drag.top - (event.clientY - drag.y);
+  });
+  viewport.addEventListener("pointerup", () => {
+    drag = null;
+    viewport.classList.remove("dragging");
+  });
+
+  try {
+    mermaid.initialize({ startOnLoad: false, theme: "default", securityLevel: "loose" });
+    await mermaid.run({ nodes: document.querySelectorAll(".mermaid") });
+    apply();
+    fit();
+  } catch (error) {
+    stage.innerHTML = '<p class="error">Не удалось отрисовать диаграммы: ' +
+      String(error) + '\n\nПроверьте доступ к cdn.jsdelivr.net</p>';
+  }
+</script>
+</body>
+</html>
